@@ -25,7 +25,7 @@ from .extract import extract_sample
 from .filter_reads import filter_sample, load_expected_index_map, write_summaries, FilterCounts
 from .cluster_umi import cluster_sample
 from .map_overlap import load_all_counts, write_overlap_outputs, plot_count_distributions
-from .plate_map import DEFAULT_POOL_REGEX, build_plate_maps
+from .plate_map import DEFAULT_NOISE_WE, DEFAULT_POOL_REGEX, PLACEMENTS, build_plate_maps
 
 
 def _read_sample_names(path: str):
@@ -122,6 +122,16 @@ def _well_equiv_arg(value: str):
     return v
 
 
+def _nonneg_float(value: str):
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number")
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return v
+
+
 def cmd_plate_map(args, exit_if_none=True):
     summaries = build_plate_maps(
         args.freq_csv, args.outdir,
@@ -129,6 +139,8 @@ def cmd_plate_map(args, exit_if_none=True):
         pool_regex=args.pool_regex,
         n_plates=args.n_plates,
         plot=not args.no_plot,
+        placement=args.placement,
+        noise_well_equiv=args.noise_well_equiv,
     )
     if not summaries and exit_if_none:
         sys.exit(1)
@@ -184,6 +196,8 @@ def cmd_run(args):
             min_well_equiv=args.plate_min_well_equiv,
             pool_regex=args.plate_pool_regex,
             n_plates=args.plate_n_plates,
+            placement=args.plate_placement,
+            noise_well_equiv=args.plate_noise_well_equiv,
             no_plot=False,
         )
         cmd_plate_map(plate_args, exit_if_none=False)
@@ -243,10 +257,21 @@ def build_parser():
                          help="barcode_x_sample_freq.csv from `map`")
     p_plate.add_argument("--outdir", required=True,
                          help="Output directory (one subdirectory per pool-set prefix)")
+    p_plate.add_argument("--placement", choices=PLACEMENTS, default="best",
+                         help="best (default): no presence cutoff; each barcode goes to its "
+                              "highest-WE plate, row and column pool, with confidence columns. "
+                              "threshold: original rules, a barcode is present in every pool "
+                              "with WE >= --min-well-equiv.")
     p_plate.add_argument("--min-well-equiv", type=_well_equiv_arg, default="auto",
-                         help="Presence cutoff in well-equivalents (freq x wells in the pool; "
+                         help="Reference cutoff in well-equivalents (freq x wells in the pool; "
                               "a barcode from one well ~ 1). 'auto' (default) picks the density "
-                              "trough between noise and real barcodes within 0.03-0.3.")
+                              "trough between noise and real barcodes within 0.03-0.3. "
+                              "threshold placement: presence cutoff; best placement: boundary "
+                              "of the high-confidence tier.")
+    p_plate.add_argument("--noise-well-equiv", type=_nonneg_float, default=DEFAULT_NOISE_WE,
+                         help="best placement: barcodes whose weakest chosen pool is below this "
+                              "WE are tier 'noise' and kept out of the maps (default "
+                              "%(default)s; 0 maps everything)")
     p_plate.add_argument("--pool-regex", default=DEFAULT_POOL_REGEX,
                          help="Regex parsing sample names into named groups prefix, kind (R/C/P) "
                               "and num (default: %(default)s)")
@@ -275,8 +300,12 @@ def build_parser():
     p_run.add_argument("--make-plate-maps", action="store_true",
                         help="After --do-map, deconvolve row/column/plate pools into 96-well "
                              "plate maps in <outdir>/5_plate_maps (see `plate-map`)")
+    p_run.add_argument("--plate-placement", choices=PLACEMENTS, default="best",
+                        help="Placement mode for --make-plate-maps (default best = no cutoff)")
     p_run.add_argument("--plate-min-well-equiv", type=_well_equiv_arg, default="auto",
-                        help="Presence cutoff for --make-plate-maps (default auto)")
+                        help="Reference cutoff for --make-plate-maps (default auto)")
+    p_run.add_argument("--plate-noise-well-equiv", type=_nonneg_float, default=DEFAULT_NOISE_WE,
+                        help="Noise-tier boundary for --make-plate-maps (default %(default)s)")
     p_run.add_argument("--plate-pool-regex", default=DEFAULT_POOL_REGEX,
                         help="Sample-name regex for --make-plate-maps")
     p_run.add_argument("--plate-n-plates", type=int, default=None,
