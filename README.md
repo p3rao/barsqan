@@ -40,6 +40,12 @@ samples.txt + FASTQ dir
                   which barcodes are shared across which sample names.
    ▼
  barcode_x_sample_counts.csv, barcode_x_sample_freq.csv, barcode_overlap_summary.csv
+        │
+        ▼
+ [5] plate-map -- (optional) deconvolve plate/row/column pools into
+                  96-well plate maps (barcode -> plate + well).
+   ▼
+ plate_<N>_map.csv, well_assignments.csv, ... (+ PNGs)
 ```
 
 Steps 1 and 3 are always run; steps 2 and 4 are optional (skip step 2 if
@@ -143,6 +149,7 @@ results/1_extracted/   {sample}.parsed.tsv, .stats.tsv, .unmatched.tsv
 results/2_filtered/    kept/{sample}.kept.tsv, filtered/{sample}.filtered.tsv, filter_summary.csv
 results/3_clustered/   {sample}.corrected_barcodes.csv
 results/4_mapped/      barcode_x_sample_counts.csv, barcode_x_sample_freq.csv, barcode_overlap_summary.csv
+results/5_plate_maps/  <prefix>/plate_<N>_map.csv, well_assignments.csv, ...   (with --make-plate-maps)
 ```
 
 ## Single-end vs paired-end
@@ -170,6 +177,7 @@ barsqan extract  --samples samples.txt --fastq-dir fastqs/ --outdir out/extracte
 barsqan filter   --parsed-dir out/extracted --index-map index_map.csv --outdir out/filtered --config cfg.yaml
 barsqan cluster  --input-dir out/filtered/kept --outdir out/clustered --config cfg.yaml
 barsqan map      --counts-dir out/clustered --outdir out/mapped
+barsqan plate-map --freq-csv out/mapped/barcode_x_sample_freq.csv --outdir out/plate_maps
 ```
 
 (If you skip `filter`, point `cluster --input-dir` at `out/extracted`
@@ -236,6 +244,52 @@ population, or whether you should adjust `--min-rel-abundance` /
 Plotting requires `matplotlib`. It is included in the conda environment
 files; if it is not installed, the `map` step still produces all CSVs and
 just prints a note that plots were skipped.
+
+### Plate maps from row/column/plate pools (`plate-map`, `run --make-plate-maps`)
+
+If clones were arrayed in 96-well plates and each well was pooled three ways
+-- into its plate pool, its row pool (one per row across all plates) and its
+column pool (one per column across all plates) -- `plate-map` turns the
+`map` step's `barcode_x_sample_freq.csv` into per-plate well maps.
+
+```bash
+barsqan plate-map --freq-csv out/mapped/barcode_x_sample_freq.csv --outdir out/plate_maps
+# or as part of the full pipeline
+barsqan run ... --do-map --make-plate-maps
+```
+
+- **Sample names** are parsed with `--pool-regex` (default
+  `<prefix>-<R|C|P><number>`, e.g. `A-4-R3`, `Aplus1-C12`, `Aplus1-P2`). Each
+  prefix with plate, row *and* column pools gets its own
+  `<outdir>/<prefix>/`; other samples are ignored. The number of plates is
+  the highest plate-pool number (override with `--n-plates`).
+- **Presence cutoff (well-equivalents).** A barcode carried by one well is
+  expected at frequency 1/(wells in the pool): 1/(12 x plates) in a row
+  pool, 1/(8 x plates) in a column pool, 1/96 in a plate pool. Frequencies
+  are converted to well-equivalents (WE = freq x wells in pool), so real
+  single-well barcodes sit near WE = 1 in every pool kind and
+  carry-over/index-hopping noise sits far below. A barcode counts as present
+  in a pool if WE >= `--min-well-equiv`. The default `auto` takes the density
+  trough of log10(WE) between 0.03 and 0.3 (written to `cutoff_summary.txt`
+  with how deep the trough is); pass a number to fix it.
+- **Placement.** Barcodes missing a whole group (no plate, row or column
+  pool above the cutoff) are dropped (`dropped_barcodes.csv`). Every
+  (plate, row, col) combination of the rest is a candidate placement with
+  `well_freq = plate_freq x row_freq x col_freq`; barcodes with more than one
+  pool in a group are flagged ambiguous. `plate_<N>_map.csv` keeps only clean
+  1 barcode : 1 well assignments -- barcodes placed in several wells and wells
+  holding several barcodes are blanked and listed in `excluded_from_map.csv`.
+  `well_assignments.csv` keeps everything, and `pool_presence.csv` lists
+  every barcode x pool WE with its presence call.
+- **Plots** (`plate_<N>_map_heatmap.png`, `plate_<N>_map_bars.png`, needs
+  matplotlib; skip with `--no-plot`): heatmap of the clean map, and a 96-well
+  grid of per-well bar charts (gray = unambiguous barcode, colored =
+  ambiguous, same color = same barcode across wells/plates; bar heights are
+  relative to the smallest well frequency, sqrt-compressed above the 85th
+  percentile).
+- A row/column/plate pool that is missing from the input (e.g. a failed
+  library) makes every barcode from those wells "missing a group"; this is
+  warned about and recorded in `cutoff_summary.txt`.
 
 ## Configuring your amplicon design
 
