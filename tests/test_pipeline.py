@@ -96,6 +96,51 @@ def test_clustering_merges_error_variants():
     print("OK: clustering merges error variants (both backends)")
 
 
+def test_qc_skip_primer():
+    """A low-quality base inside the primer fails the default QC but passes
+    with qc_skip_primer; a low-quality base in the barcode fails either way,
+    and is located by the barcode's matched span even when the primer match
+    contains an indel."""
+    import dataclasses
+    from collections import Counter
+    from barsqan.config import Config
+    from barsqan.extract import AmpliconExtractor, ExtractStats
+
+    cfg = Config()
+    p1 = cfg.inner_p1_primer
+    bc = "AAAAAacGGGGGgaCCCCCtcTTTTT".upper()
+    down = "GCCACGGCCGCGTCGACCCCACGCCCCTCTTT"
+    pre = "TGACCA" + "ACGTACGT"                      # index1 + UMI1
+    hi, lo = "I", "/"                                 # Q40, Q14
+
+    def run(seq, qual, skip):
+        c = dataclasses.replace(cfg, qmin=20, qc_skip_primer=skip)
+        st = ExtractStats()
+        row = AmpliconExtractor(c).process_single(seq, qual, st, Counter())
+        return row, st
+
+    seq = pre + p1 + bc + down
+    q_primer_low = hi * len(pre) + hi * 5 + lo + hi * (len(p1) - 6) + hi * (len(bc) + len(down))
+    q_bc_low = hi * (len(pre) + len(p1) + 3) + lo + hi * (len(bc) - 4 + len(down))
+
+    row, st = run(seq, q_primer_low, skip=False)
+    assert row is None and st.quality_fail == 1
+    row, st = run(seq, q_primer_low, skip=True)
+    assert row is not None and row["Barcode"] == bc and st.passed == 1
+
+    for skip in (False, True):
+        row, st = run(seq, q_bc_low, skip=skip)
+        assert row is None and st.quality_fail == 1, f"barcode low-Q not caught (skip={skip})"
+
+    # primer with a 1-base deletion: the barcode shifts left by one; the
+    # low-Q base must still be found at its true (matched) position.
+    seq_del = pre + p1[:10] + p1[11:] + bc + down
+    q_del = hi * (len(pre) + len(p1) - 1 + 3) + lo + hi * (len(bc) - 4 + len(down))
+    row, st = run(seq_del, q_del, skip=True)
+    assert row is None and st.quality_fail == 1
+    print("OK: qc_skip_primer skips primer bases but still checks the barcode")
+
+
 def _write_cluster_csv(d, sample, counts):
     import csv as _csv
     total = sum(counts.values())
@@ -198,6 +243,7 @@ def test_map_plot_generation():
 if __name__ == "__main__":
     test_full_pipeline()
     test_clustering_merges_error_variants()
+    test_qc_skip_primer()
     test_map_relative_abundance_can_drop_large_fraction()
     test_map_mean_vs_median_reference()
     test_map_relative_abundance_end_to_end()

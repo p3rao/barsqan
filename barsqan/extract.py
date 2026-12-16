@@ -127,14 +127,36 @@ class AmpliconExtractor:
         self.bc_len = bc_len
         self.r1_qc_len = cfg.index1_len + cfg.umi1_len + len(cfg.inner_p1_primer) + bc_len
         self.r2_qc_len = cfg.index2_len + cfg.umi2_len + len(cfg.inner_p2_primer)
+        # qc_skip_primer: only the fixed-position index+UMI prefix is checked
+        # before matching; the barcode is checked after, at its matched span.
+        self.r1_prefix_len = cfg.index1_len + cfg.umi1_len
+        self.r2_prefix_len = cfg.index2_len + cfg.umi2_len
+
+    def _pre_qc_ok(self, r1_qual, r2_qual=None) -> bool:
+        """Quality check done before regex matching."""
+        cfg = self.cfg
+        if cfg.qc_skip_primer:
+            r1_len, r2_len = self.r1_prefix_len, self.r2_prefix_len
+        else:
+            r1_len, r2_len = self.r1_qc_len, self.r2_qc_len
+        if not region_all_q(r1_qual, 0, r1_len, cfg.qmin):
+            return False
+        return r2_qual is None or region_all_q(r2_qual, 0, r2_len, cfg.qmin)
+
+    def _barcode_qc_ok(self, r1_qual, m1) -> bool:
+        """Barcode quality check after matching (qc_skip_primer mode only;
+        otherwise the barcode was already covered by _pre_qc_ok)."""
+        if not self.cfg.qc_skip_primer:
+            return True
+        start = m1.start(3)
+        return region_all_q(r1_qual, start, m1.end(3) - start, self.cfg.qmin)
 
     # -------------------- paired-end --------------------
     def process_pair(self, r1_seq, r1_qual, r2_seq, r2_qual, stats: ExtractStats, unmatched: Counter):
         cfg = self.cfg
         stats.total_reads += 1
 
-        if not region_all_q(r1_qual, 0, self.r1_qc_len, cfg.qmin) or \
-           not region_all_q(r2_qual, 0, self.r2_qc_len, cfg.qmin):
+        if not self._pre_qc_ok(r1_qual, r2_qual):
             stats.quality_fail += 1
             return None
 
@@ -143,6 +165,10 @@ class AmpliconExtractor:
         if not (m1 and m2):
             stats.regex_fail += 1
             unmatched[r1_seq[:60]] += 1
+            return None
+
+        if not self._barcode_qc_ok(r1_qual, m1):
+            stats.quality_fail += 1
             return None
 
         idx1, umi1, barcode, r1_down = m1.group(1), m1.group(2), m1.group(3), m1.group(4)
@@ -171,7 +197,7 @@ class AmpliconExtractor:
         cfg = self.cfg
         stats.total_reads += 1
 
-        if not region_all_q(r1_qual, 0, self.r1_qc_len, cfg.qmin):
+        if not self._pre_qc_ok(r1_qual):
             stats.quality_fail += 1
             return None
 
@@ -179,6 +205,10 @@ class AmpliconExtractor:
         if not m1:
             stats.regex_fail += 1
             unmatched[r1_seq[:60]] += 1
+            return None
+
+        if not self._barcode_qc_ok(r1_qual, m1):
+            stats.quality_fail += 1
             return None
 
         idx1, umi1, barcode, _r1_down = m1.group(1), m1.group(2), m1.group(3), m1.group(4)

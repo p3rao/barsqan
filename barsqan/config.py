@@ -67,6 +67,13 @@ class Config:
     # region is only used for structural/overlap validation, and requiring
     # Q30+ there discards the majority of real reads for no benefit.
     qmin: int = 25
+    # If True, the qmin check skips the inner primer bases and covers only
+    # index+UMI (both reads) and the barcode (R1, at its regex-matched
+    # position). The primers are already fuzzy-matched (primer*_max_edits),
+    # so a low-quality primer base does not affect any extracted field. Useful
+    # with binned qualities (e.g. MiniSeq/NextSeq: Q2/14/21/28/32/37), where a
+    # single Q14 primer base would otherwise reject an otherwise good read.
+    qc_skip_primer: bool = False
 
     # ---------------- Internal-index filtering ----------------
     # Length of each index "chunk" checked independently against the
