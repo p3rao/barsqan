@@ -64,6 +64,28 @@ def test_full_pipeline(tmp_path=None):
     print("OK: full pipeline smoke test passed")
 
 
+def test_run_without_index_map():
+    """Without --index-map, cluster reads 1_extracted/ directly: only *.parsed.tsv
+    tables are clustered, not extract's .unmatched.tsv / .stats.tsv side files."""
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    outdir = os.path.join(tmp, "noidx")
+    run([
+        sys.executable, "-m", "barsqan.cli", "run",
+        "--samples", os.path.join(EXAMPLE_DIR, "samples.txt"),
+        "--fastq-dir", EXAMPLE_DIR,
+        "--outdir", outdir,
+        "--do-map",
+        "--config", os.path.join(ROOT, "config.example.yaml"),
+    ])
+    samples = [l.strip() for l in open(os.path.join(EXAMPLE_DIR, "samples.txt")) if l.strip()]
+    clustered = sorted(os.listdir(os.path.join(outdir, "3_clustered")))
+    assert clustered == sorted(f"{s}.corrected_barcodes.csv" for s in samples), clustered
+    assert os.path.exists(os.path.join(outdir, "4_mapped", "barcode_x_sample_counts.csv"))
+    shutil.rmtree(tmp)
+    print("OK: run without --index-map clusters only the extracted read tables")
+
+
 def test_clustering_merges_error_variants():
     """A 1-edit low-count variant collapses into its abundant parent, and
     both backends agree. Also guards against the O(N^2) regression by keeping
@@ -375,6 +397,7 @@ def test_map_plot_generation():
 
 if __name__ == "__main__":
     test_full_pipeline()
+    test_run_without_index_map()
     test_clustering_merges_error_variants()
     test_qc_skip_primer()
     test_plate_map_deconvolution()

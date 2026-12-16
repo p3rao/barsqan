@@ -16,6 +16,7 @@ tunable parameter.
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import sys
 
@@ -71,16 +72,37 @@ def _glob_parsed(parsed_dir):
     return glob.glob(os.path.join(parsed_dir, "*.parsed.tsv"))
 
 
+def _cluster_inputs(input_dir):
+    """Read tables to cluster: *.kept.tsv (filter output) if present, else *.parsed.tsv
+    (extract output), else any *.tsv. Files without a Barcode column (e.g. extract's
+    .unmatched.tsv and .stats.tsv) are skipped."""
+    import glob
+    for pattern in ("*.kept.tsv", "*.parsed.tsv", "*.tsv"):
+        candidates = sorted(glob.glob(os.path.join(input_dir, pattern)))
+        if candidates:
+            break
+    files = []
+    for path in candidates:
+        with open(path, newline="") as f:
+            fields = csv.DictReader(f, delimiter="\t").fieldnames or []
+        if "Barcode" in fields:
+            files.append(path)
+        else:
+            print(f"[cluster] skipping {os.path.basename(path)}: not a read table "
+                  f"(no Barcode column)", file=sys.stderr)
+    return files
+
+
 def cmd_cluster(args):
     cfg = Config.from_yaml(args.config)
     os.makedirs(args.outdir, exist_ok=True)
 
-    import glob
     from .distance import backend_name
     print(f"[cluster] edit-distance backend: {backend_name()}", file=sys.stderr)
-    input_files = sorted(glob.glob(os.path.join(args.input_dir, "*.tsv")))
+    input_files = _cluster_inputs(args.input_dir)
     if not input_files:
-        print(f"[cluster] No .tsv files found in {args.input_dir}", file=sys.stderr)
+        print(f"[cluster] No barcode read tables (.kept.tsv / .parsed.tsv / .tsv with a "
+              f"Barcode column) found in {args.input_dir}", file=sys.stderr)
         sys.exit(1)
 
     for tsv_path in input_files:
@@ -227,7 +249,9 @@ def build_parser():
 
     p_cluster = sub.add_parser("cluster", help="Collapse UMIs and cluster barcode variants")
     p_cluster.add_argument("--input-dir", required=True,
-                            help="Directory of .tsv files to cluster (e.g. kept/ from `filter`, or extract outdir)")
+                            help="Directory of read tables to cluster: *.kept.tsv (kept/ from "
+                                 "`filter`) if present, else *.parsed.tsv (extract outdir), else "
+                                 "any *.tsv with a Barcode column")
     p_cluster.add_argument("--outdir", required=True)
     p_cluster.add_argument("--config", **common_cfg)
     p_cluster.set_defaults(func=cmd_cluster)
