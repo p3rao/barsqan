@@ -6,7 +6,9 @@ Subcommands:
   filter    - filter parsed barcodes by expected internal index + motif re-check
   cluster   - collapse UMIs and cluster barcode sequencing-error variants
   map       - build a barcode x sample overlap matrix from cluster outputs
+  plate-map - deconvolve row/column/plate pools from `map` output into 96-well plate maps
   run       - convenience pipeline: extract -> filter (optional) -> cluster -> map (optional)
+              -> plate maps (optional, --make-plate-maps)
 
 See README.md for a full walkthrough and `config.example.yaml` for every
 tunable parameter.
@@ -14,6 +16,7 @@ tunable parameter.
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import sys
 
@@ -23,6 +26,7 @@ from .extract import extract_sample
 from .filter_reads import filter_sample, load_expected_index_map, write_summaries, FilterCounts
 from .cluster_umi import cluster_sample
 from .map_overlap import load_all_counts, write_overlap_outputs, plot_count_distributions
+from .plate_map import DEFAULT_NOISE_WE, DEFAULT_POOL_REGEX, PLACEMENTS, build_plate_maps
 
 
 def _read_sample_names(path: str):
@@ -68,16 +72,37 @@ def _glob_parsed(parsed_dir):
     return glob.glob(os.path.join(parsed_dir, "*.parsed.tsv"))
 
 
+def _cluster_inputs(input_dir):
+    """Read tables to cluster: *.kept.tsv (filter output) if present, else *.parsed.tsv
+    (extract output), else any *.tsv. Files without a Barcode column (e.g. extract's
+    .unmatched.tsv and .stats.tsv) are skipped."""
+    import glob
+    for pattern in ("*.kept.tsv", "*.parsed.tsv", "*.tsv"):
+        candidates = sorted(glob.glob(os.path.join(input_dir, pattern)))
+        if candidates:
+            break
+    files = []
+    for path in candidates:
+        with open(path, newline="") as f:
+            fields = csv.DictReader(f, delimiter="\t").fieldnames or []
+        if "Barcode" in fields:
+            files.append(path)
+        else:
+            print(f"[cluster] skipping {os.path.basename(path)}: not a read table "
+                  f"(no Barcode column)", file=sys.stderr)
+    return files
+
+
 def cmd_cluster(args):
     cfg = Config.from_yaml(args.config)
     os.makedirs(args.outdir, exist_ok=True)
 
-    import glob
     from .distance import backend_name
     print(f"[cluster] edit-distance backend: {backend_name()}", file=sys.stderr)
-    input_files = sorted(glob.glob(os.path.join(args.input_dir, "*.tsv")))
+    input_files = _cluster_inputs(args.input_dir)
     if not input_files:
-        print(f"[cluster] No .tsv files found in {args.input_dir}", file=sys.stderr)
+        print(f"[cluster] No barcode read tables (.kept.tsv / .parsed.tsv / .tsv with a "
+              f"Barcode column) found in {args.input_dir}", file=sys.stderr)
         sys.exit(1)
 
     for tsv_path in input_files:
@@ -107,6 +132,42 @@ def cmd_map(args):
             print(f"[map] wrote {len(pngs)} distribution plot(s) -> {os.path.join(args.outdir, 'plots')}", file=sys.stderr)
 
 
+def _well_equiv_arg(value: str):
+    if value == "auto":
+        return value
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be 'auto' or a number")
+    if v <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return v
+
+
+def _nonneg_float(value: str):
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number")
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return v
+
+
+def cmd_plate_map(args, exit_if_none=True):
+    summaries = build_plate_maps(
+        args.freq_csv, args.outdir,
+        min_well_equiv=args.min_well_equiv,
+        pool_regex=args.pool_regex,
+        n_plates=args.n_plates,
+        plot=not args.no_plot,
+        placement=args.placement,
+        noise_well_equiv=args.noise_well_equiv,
+    )
+    if not summaries and exit_if_none:
+        sys.exit(1)
+
+
 def cmd_run(args):
     cfg_path = args.config
     extract_dir = os.path.join(args.outdir, "1_extracted")
@@ -118,6 +179,10 @@ def cmd_run(args):
         config=cfg_path, samples=args.samples, fastq_dir=args.fastq_dir,
         outdir=extract_dir, mode=args.mode,
     )
+    if args.make_plate_maps and not args.do_map:
+        print("[run] --make-plate-maps requires --do-map", file=sys.stderr)
+        sys.exit(2)
+
     cmd_extract(extract_args)
 
     cluster_input_dir = extract_dir
@@ -146,6 +211,19 @@ def cmd_run(args):
     else:
         print("[run] --do-map not set, skipping cross-sample mapping step.", file=sys.stderr)
 
+    if args.make_plate_maps:
+        plate_args = argparse.Namespace(
+            freq_csv=os.path.join(map_dir, "barcode_x_sample_freq.csv"),
+            outdir=os.path.join(args.outdir, "5_plate_maps"),
+            min_well_equiv=args.plate_min_well_equiv,
+            pool_regex=args.plate_pool_regex,
+            n_plates=args.plate_n_plates,
+            placement=args.plate_placement,
+            noise_well_equiv=args.plate_noise_well_equiv,
+            no_plot=False,
+        )
+        cmd_plate_map(plate_args, exit_if_none=False)
+
 
 def build_parser():
     p = argparse.ArgumentParser(prog="barsqan", description=__doc__)
@@ -171,7 +249,9 @@ def build_parser():
 
     p_cluster = sub.add_parser("cluster", help="Collapse UMIs and cluster barcode variants")
     p_cluster.add_argument("--input-dir", required=True,
-                            help="Directory of .tsv files to cluster (e.g. kept/ from `filter`, or extract outdir)")
+                            help="Directory of read tables to cluster: *.kept.tsv (kept/ from "
+                                 "`filter`) if present, else *.parsed.tsv (extract outdir), else "
+                                 "any *.tsv with a Barcode column")
     p_cluster.add_argument("--outdir", required=True)
     p_cluster.add_argument("--config", **common_cfg)
     p_cluster.set_defaults(func=cmd_cluster)
@@ -194,6 +274,36 @@ def build_parser():
                              "with the relative-abundance cutoff marked, to <outdir>/plots/.")
     p_map.set_defaults(func=cmd_map)
 
+    p_plate = sub.add_parser(
+        "plate-map",
+        help="Deconvolve row/column/plate pools (from `map`) into 96-well plate maps")
+    p_plate.add_argument("--freq-csv", required=True,
+                         help="barcode_x_sample_freq.csv from `map`")
+    p_plate.add_argument("--outdir", required=True,
+                         help="Output directory (one subdirectory per pool-set prefix)")
+    p_plate.add_argument("--placement", choices=PLACEMENTS, default="best",
+                         help="best (default): no presence cutoff; each barcode goes to its "
+                              "highest-WE plate, row and column pool, with confidence columns. "
+                              "threshold: original rules, a barcode is present in every pool "
+                              "with WE >= --min-well-equiv.")
+    p_plate.add_argument("--min-well-equiv", type=_well_equiv_arg, default="auto",
+                         help="Reference cutoff in well-equivalents (freq x wells in the pool; "
+                              "a barcode from one well ~ 1). 'auto' (default) picks the density "
+                              "trough between noise and real barcodes within 0.03-0.3. "
+                              "threshold placement: presence cutoff; best placement: boundary "
+                              "of the high-confidence tier.")
+    p_plate.add_argument("--noise-well-equiv", type=_nonneg_float, default=DEFAULT_NOISE_WE,
+                         help="best placement: barcodes whose weakest chosen pool is below this "
+                              "WE are tier 'noise' and kept out of the maps (default "
+                              "%(default)s; 0 maps everything)")
+    p_plate.add_argument("--pool-regex", default=DEFAULT_POOL_REGEX,
+                         help="Regex parsing sample names into named groups prefix, kind (R/C/P) "
+                              "and num (default: %(default)s)")
+    p_plate.add_argument("--n-plates", type=int, default=None,
+                         help="Plates pooled (default: highest plate-pool number found)")
+    p_plate.add_argument("--no-plot", action="store_true", help="Skip PNG plots")
+    p_plate.set_defaults(func=cmd_plate_map)
+
     p_run = sub.add_parser("run", help="Run the full pipeline: extract -> [filter] -> cluster -> [map]")
     p_run.add_argument("--samples", required=True)
     p_run.add_argument("--fastq-dir", required=True)
@@ -211,6 +321,19 @@ def build_parser():
                         help="Reference statistic for --map-min-rel-abundance (default median).")
     p_run.add_argument("--map-plot", action="store_true",
                         help="Write per-sample count-distribution plots with the cutoff marked.")
+    p_run.add_argument("--make-plate-maps", action="store_true",
+                        help="After --do-map, deconvolve row/column/plate pools into 96-well "
+                             "plate maps in <outdir>/5_plate_maps (see `plate-map`)")
+    p_run.add_argument("--plate-placement", choices=PLACEMENTS, default="best",
+                        help="Placement mode for --make-plate-maps (default best = no cutoff)")
+    p_run.add_argument("--plate-min-well-equiv", type=_well_equiv_arg, default="auto",
+                        help="Reference cutoff for --make-plate-maps (default auto)")
+    p_run.add_argument("--plate-noise-well-equiv", type=_nonneg_float, default=DEFAULT_NOISE_WE,
+                        help="Noise-tier boundary for --make-plate-maps (default %(default)s)")
+    p_run.add_argument("--plate-pool-regex", default=DEFAULT_POOL_REGEX,
+                        help="Sample-name regex for --make-plate-maps")
+    p_run.add_argument("--plate-n-plates", type=int, default=None,
+                        help="Plates pooled, for --make-plate-maps (default: inferred)")
     p_run.add_argument("--config", **common_cfg)
     p_run.set_defaults(func=cmd_run)
 

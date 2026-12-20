@@ -64,6 +64,28 @@ def test_full_pipeline(tmp_path=None):
     print("OK: full pipeline smoke test passed")
 
 
+def test_run_without_index_map():
+    """Without --index-map, cluster reads 1_extracted/ directly: only *.parsed.tsv
+    tables are clustered, not extract's .unmatched.tsv / .stats.tsv side files."""
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    outdir = os.path.join(tmp, "noidx")
+    run([
+        sys.executable, "-m", "barsqan.cli", "run",
+        "--samples", os.path.join(EXAMPLE_DIR, "samples.txt"),
+        "--fastq-dir", EXAMPLE_DIR,
+        "--outdir", outdir,
+        "--do-map",
+        "--config", os.path.join(ROOT, "config.example.yaml"),
+    ])
+    samples = [l.strip() for l in open(os.path.join(EXAMPLE_DIR, "samples.txt")) if l.strip()]
+    clustered = sorted(os.listdir(os.path.join(outdir, "3_clustered")))
+    assert clustered == sorted(f"{s}.corrected_barcodes.csv" for s in samples), clustered
+    assert os.path.exists(os.path.join(outdir, "4_mapped", "barcode_x_sample_counts.csv"))
+    shutil.rmtree(tmp)
+    print("OK: run without --index-map clusters only the extracted read tables")
+
+
 def test_clustering_merges_error_variants():
     """A 1-edit low-count variant collapses into its abundant parent, and
     both backends agree. Also guards against the O(N^2) regression by keeping
@@ -94,6 +116,184 @@ def test_clustering_merges_error_variants():
         assert rep[parent] == 503, f"parent count wrong: {rep[parent]}"
         assert len(rep) == 2
     print("OK: clustering merges error variants (both backends)")
+
+
+def test_qc_skip_primer():
+    """A low-quality base inside the primer fails the default QC but passes
+    with qc_skip_primer; a low-quality base in the barcode fails either way,
+    and is located by the barcode's matched span even when the primer match
+    contains an indel."""
+    import dataclasses
+    from collections import Counter
+    from barsqan.config import Config
+    from barsqan.extract import AmpliconExtractor, ExtractStats
+
+    cfg = Config()
+    p1 = cfg.inner_p1_primer
+    bc = "AAAAAacGGGGGgaCCCCCtcTTTTT".upper()
+    down = "GCCACGGCCGCGTCGACCCCACGCCCCTCTTT"
+    pre = "TGACCA" + "ACGTACGT"                      # index1 + UMI1
+    hi, lo = "I", "/"                                 # Q40, Q14
+
+    def run(seq, qual, skip):
+        c = dataclasses.replace(cfg, qmin=20, qc_skip_primer=skip)
+        st = ExtractStats()
+        row = AmpliconExtractor(c).process_single(seq, qual, st, Counter())
+        return row, st
+
+    seq = pre + p1 + bc + down
+    q_primer_low = hi * len(pre) + hi * 5 + lo + hi * (len(p1) - 6) + hi * (len(bc) + len(down))
+    q_bc_low = hi * (len(pre) + len(p1) + 3) + lo + hi * (len(bc) - 4 + len(down))
+
+    row, st = run(seq, q_primer_low, skip=False)
+    assert row is None and st.quality_fail == 1
+    row, st = run(seq, q_primer_low, skip=True)
+    assert row is not None and row["Barcode"] == bc and st.passed == 1
+
+    for skip in (False, True):
+        row, st = run(seq, q_bc_low, skip=skip)
+        assert row is None and st.quality_fail == 1, f"barcode low-Q not caught (skip={skip})"
+
+    # primer with a 1-base deletion: the barcode shifts left by one; the
+    # low-Q base must still be found at its true (matched) position.
+    seq_del = pre + p1[:10] + p1[11:] + bc + down
+    q_del = hi * (len(pre) + len(p1) - 1 + 3) + lo + hi * (len(bc) - 4 + len(down))
+    row, st = run(seq_del, q_del, skip=True)
+    assert row is None and st.quality_fail == 1
+    print("OK: qc_skip_primer skips primer bases but still checks the barcode")
+
+
+def test_plate_map_deconvolution():
+    """Synthetic 2-plate row/col/plate pooling, both placement modes.
+
+    threshold: clean wells are placed exactly, sub-cutoff noise is ignored, a
+    barcode present in two wells is flagged ambiguous and excluded from the
+    clean map, a two-barcode well is excluded as multi_barcode_well, and the
+    auto cutoff falls in the noise gap.
+    best (default, no cutoff): every real barcode lands in its true well at
+    tier high despite carry-over noise, the two-well barcode is flagged
+    ambiguous, a barcode with no plate-pool reads keeps its row/column
+    (plate_unknown), and a noise-only barcode stays out of the maps."""
+    import random
+    import tempfile
+    from collections import defaultdict
+    from barsqan.plate_map import build_plate_maps
+
+    rng = random.Random(1)
+    rows, cols, n_plates = "ABCDEFGH", 12, 2
+
+    def rand_bc():
+        return "".join(rng.choice("ACGT") for _ in range(26))
+
+    # truth: (plate, row_idx 1-8, col 1-12) -> list of barcodes
+    truth = defaultdict(list)
+    for p in (1, 2):
+        for r in range(1, 9):
+            for c in range(1, 13):
+                if rng.random() < 0.5:
+                    truth[(p, r, c)].append(rand_bc())
+    clean_well = next(k for k, v in truth.items() if len(v) == 1)
+    clean_bc = truth[clean_well][0]
+    free = [(p, r, c) for p in (1, 2) for r in range(1, 9) for c in range(1, 13) if (p, r, c) not in truth]
+    dup_bc = rand_bc()                     # same barcode in two wells (different row+col)
+    w1 = free[0]
+    w2 = next(w for w in free[1:] if w[1] != w1[1] and w[2] != w1[2])
+    truth[w1].append(dup_bc)
+    truth[w2].append(dup_bc)
+    pair_well = free[-1]                   # two barcodes in one well
+    truth[pair_well] += [rand_bc(), rand_bc()]
+
+    # pool reads: each barcode-in-well contributes ~100 reads (+/-50%) to its pools
+    counts = defaultdict(lambda: defaultdict(float))
+    for (p, r, c), bcs in truth.items():
+        for bc in bcs:
+            n = 100 * rng.uniform(0.5, 1.5)
+            counts[f"X-P{p}"][bc] += n
+            counts[f"X-R{r}"][bc] += n
+            counts[f"X-C{c}"][bc] += n
+    all_bcs = sorted({bc for v in truth.values() for bc in v})
+    for s in list(counts):                 # low-level carry-over noise (~1-3% of a well)
+        for bc in rng.sample(all_bcs, 15):
+            if bc not in counts[s]:
+                counts[s][bc] = rng.uniform(1, 3)
+    noplate_bc = rand_bc()                 # real row/col signal, never in a plate pool
+    counts["X-R3"][noplate_bc] += 100
+    counts["X-C5"][noplate_bc] += 100
+    noise_bc = rand_bc()                   # only stray reads (~1% of a well) everywhere
+    for s in ("X-P1", "X-R1", "X-C1"):
+        counts[s][noise_bc] += 1
+    all_bcs = sorted(all_bcs + [noplate_bc, noise_bc])
+    samples = sorted(counts)
+    tmp = tempfile.mkdtemp()
+    freq_csv = os.path.join(tmp, "freq.csv")
+    with open(freq_csv, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["barcode"] + samples)
+        tot = {s: sum(counts[s].values()) for s in samples}
+        for bc in all_bcs:
+            w.writerow([bc] + [f"{counts[s][bc] / tot[s]:.6f}" if bc in counts[s] else "" for s in samples])
+
+    out = os.path.join(tmp, "plates")
+    summ = build_plate_maps(freq_csv, out, min_well_equiv="auto", plot=True, placement="threshold",
+                            log=lambda m: None)
+    assert list(summ) == ["X"], summ
+    assert 0.03 < summ["X"]["cutoff"] < 0.3, summ["X"]["cutoff"]
+    d = os.path.join(out, "X")
+
+    assign = list(csv.DictReader(open(os.path.join(d, "well_assignments.csv"))))
+    placed = {(int(a["plate"]), rows.index(a["row"]) + 1, int(a["col"]), a["barcode"]) for a in assign}
+    expected = {(p, r, c, bc) for (p, r, c), bcs in truth.items() for bc in bcs if bc != dup_bc}
+    assert expected <= placed, f"missing placements: {len(expected - placed)}"
+    extra = {x for x in placed - expected if x[3] != dup_bc}
+    assert not extra, f"noise placed as real: {extra}"
+
+    amb = {a["barcode"] for a in csv.DictReader(open(os.path.join(d, "ambiguous_barcodes.csv")))}
+    assert amb == {dup_bc}, amb
+    excl = list(csv.DictReader(open(os.path.join(d, "excluded_from_map.csv"))))
+    reasons = {(e["barcode"], e["exclusion_reason"]) for e in excl}
+    assert any(bc == dup_bc for bc, _ in reasons)
+    assert all((bc, "multi_barcode_well") in reasons for bc in truth[pair_well])
+
+    p, r, c = clean_well
+    grid = list(csv.reader(open(os.path.join(d, f"plate_{p}_map.csv"))))
+    assert grid[r][c] != "", "clean well missing from plate map CSV"
+    for f in ("plate_1_map_heatmap.png", "plate_2_map_bars.png", "placement_summary.txt",
+              "pool_presence.csv", "plate_1_layout.csv", "occupancy.png"):
+        assert os.path.exists(os.path.join(d, f)), f
+
+    # fixed cutoff above the real mode removes everything -> no placements
+    summ_hi = build_plate_maps(freq_csv, os.path.join(tmp, "hi"), min_well_equiv=50, plot=False,
+                               placement="threshold", log=lambda m: None)
+    assert summ_hi["X"]["placed"] == 0
+
+    # ---- best-pool placement (default)
+    out_b = os.path.join(tmp, "best")
+    summ_b = build_plate_maps(freq_csv, out_b, plot=True, log=lambda m: None)
+    assert summ_b["X"]["placement"] == "best"
+    db = os.path.join(out_b, "X")
+    rows_b = {a["barcode"]: a for a in csv.DictReader(open(os.path.join(db, "well_assignments.csv")))}
+    for (p, r, c), bcs in truth.items():
+        for bc in bcs:
+            if bc == dup_bc:
+                continue
+            a = rows_b[bc]
+            assert (a["status"], a["tier"]) == ("placed", "high"), a
+            assert (int(a["plate"]), int(a["row"]), int(a["col"])) == (p, r, c), (a, (p, r, c))
+    assert rows_b[dup_bc]["ambiguous"] == "True", rows_b[dup_bc]
+    assert (rows_b[noplate_bc]["status"], rows_b[noplate_bc]["row"], rows_b[noplate_bc]["col"]) == \
+        ("plate_unknown", "3", "5"), rows_b[noplate_bc]
+    assert rows_b[noise_bc]["tier"] == "noise", rows_b[noise_bc]
+    excl_b = list(csv.DictReader(open(os.path.join(db, "excluded_from_map.csv"))))
+    assert {e["barcode"] for e in excl_b if e["exclusion_reason"] == "multi_barcode_well"} >= set(truth[pair_well])
+    assert noise_bc not in {e["barcode"] for e in excl_b}
+    layout = list(csv.reader(open(os.path.join(db, f"plate_{pair_well[0]}_layout.csv"))))
+    assert set(layout[pair_well[1]][pair_well[2]].split(";")) == set(truth[pair_well])
+    unk = list(csv.reader(open(os.path.join(db, "plate_unknown_layout.csv"))))
+    assert unk[3][5] == noplate_bc
+    for f in ("occupancy.png", "placement_summary.txt", "plate_1_map_bars.png"):
+        assert os.path.exists(os.path.join(db, f)), f
+    shutil.rmtree(tmp)
+    print("OK: plate-map threshold and best-pool placement place wells and flag ambiguous/multi-barcode wells")
 
 
 def _write_cluster_csv(d, sample, counts):
@@ -197,7 +397,10 @@ def test_map_plot_generation():
 
 if __name__ == "__main__":
     test_full_pipeline()
+    test_run_without_index_map()
     test_clustering_merges_error_variants()
+    test_qc_skip_primer()
+    test_plate_map_deconvolution()
     test_map_relative_abundance_can_drop_large_fraction()
     test_map_mean_vs_median_reference()
     test_map_relative_abundance_end_to_end()

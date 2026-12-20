@@ -24,6 +24,8 @@ overlap_max_mismatch: 4
 
 # ---- Quality filtering ----
 qmin: 25
+# true = skip primer bases in the qmin check (index+UMI+barcode only)
+qc_skip_primer: false
 
 # ---- Internal-index filtering ----
 index_chunk_len: 6
